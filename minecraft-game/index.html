@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VoxelCraft</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { display: block; }
+
+  #overlay {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.75);
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    color: #fff; z-index: 10;
+    gap: 16px;
+  }
+  #overlay h1 { font-size: 3rem; color: #5d8a3c; text-shadow: 3px 3px #000; letter-spacing: 2px; }
+  #overlay p { font-size: 1rem; color: #ccc; }
+  #overlay button {
+    margin-top: 12px;
+    padding: 12px 36px;
+    font-size: 1.2rem;
+    background: #5d8a3c;
+    border: 3px solid #3a5c22;
+    color: #fff;
+    cursor: pointer;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+  #overlay button:hover { background: #6fa847; }
+  .controls { font-size: 0.85rem; color: #aaa; line-height: 1.8; text-align: center; }
+
+  #crosshair {
+    position: fixed;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 20px; height: 20px;
+    pointer-events: none;
+    z-index: 5;
+    display: none;
+  }
+  #crosshair::before, #crosshair::after {
+    content: '';
+    position: absolute;
+    background: rgba(255,255,255,0.85);
+  }
+  #crosshair::before { width: 2px; height: 100%; left: 50%; transform: translateX(-50%); }
+  #crosshair::after  { height: 2px; width: 100%; top: 50%; transform: translateY(-50%); }
+
+  #hud {
+    position: fixed; bottom: 20px; left: 50%;
+    transform: translateX(-50%);
+    color: #fff; font-size: 0.8rem;
+    text-shadow: 1px 1px #000;
+    display: none;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<div id="overlay">
+  <h1>VoxelCraft</h1>
+  <div class="controls">
+    <b>WASD</b> — Move &nbsp;|&nbsp; <b>Space</b> — Jump<br>
+    <b>Mouse</b> — Look &nbsp;|&nbsp; <b>ESC</b> — Pause
+  </div>
+  <button id="startBtn">Click to Play</button>
+</div>
+
+<div id="crosshair"></div>
+<div id="hud">Press ESC to pause</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ─── World Constants ──────────────────────────────────────────────────────────
+const WORLD_W = 32, WORLD_D = 32;
+const BLOCK_SIZE = 1;
+const GRAVITY = -22;
+const JUMP_VEL = 9;
+const PLAYER_HEIGHT = 1.75;
+const PLAYER_RADIUS = 0.3;
+const MOVE_SPEED = 5;
+
+// Block type IDs
+const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, WOOD = 4, LEAVES = 5, SAND = 6, WATER_B = 7;
+
+// ─── Block colours ────────────────────────────────────────────────────────────
+const BLOCK_COLORS = {
+  [GRASS]:  [0x4e9e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d], // top,bot,N,S,W,E
+  [DIRT]:   [0x7a4e2d],
+  [STONE]:  [0x888888],
+  [WOOD]:   [0x8b5e2f],
+  [LEAVES]: [0x2d7a1a],
+  [SAND]:   [0xd4b96a],
+  [WATER_B]:[0x2255cc],
+};
+
+// ─── Scene Setup ─────────────────────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.setPixelRatio(window.devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 20, 60);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 100);
+
+// Lighting
+const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+scene.add(ambient);
+const sun = new THREE.DirectionalLight(0xfff5cc, 0.9);
+sun.position.set(10, 20, 10);
+sun.castShadow = true;
+scene.add(sun);
+
+// ─── World Data ───────────────────────────────────────────────────────────────
+// 3D array: world[x][y][z]
+const MAX_HEIGHT = 12;
+const world = [];
+for (let x = 0; x < WORLD_W; x++) {
+  world[x] = [];
+  for (let y = 0; y < MAX_HEIGHT; y++) {
+    world[x][y] = new Uint8Array(WORLD_D);
+  }
+}
+
+function getBlock(x, y, z) {
+  if (x < 0 || x >= WORLD_W || y < 0 || y >= MAX_HEIGHT || z < 0 || z >= WORLD_D) return 0;
+  return world[x][y][z];
+}
+function setBlock(x, y, z, type) {
+  if (x < 0 || x >= WORLD_W || y < 0 || y >= MAX_HEIGHT || z < 0 || z >= WORLD_D) return;
+  world[x][y][z] = type;
+}
+
+// Simple smooth noise
+function smoothNoise(x, z) {
+  // layered pseudo-random heights
+  const s = Math.sin(x * 0.37 + z * 0.53) * 0.5 +
+            Math.sin(x * 0.13 + z * 0.71) * 0.3 +
+            Math.sin(x * 0.61 - z * 0.29) * 0.2;
+  return (s + 1) / 2; // 0..1
+}
+
+function generateTerrain() {
+  for (let x = 0; x < WORLD_W; x++) {
+    for (let z = 0; z < WORLD_D; z++) {
+      const n = smoothNoise(x, z);
+      const h = Math.floor(2 + n * 5); // height 2..7
+
+      // Check if near water depression
+      const isBeach = n < 0.28;
+      const isStone = n > 0.75;
+
+      for (let y = 0; y < MAX_HEIGHT; y++) {
+        if (y < h - 2) {
+          setBlock(x, y, z, STONE);
+        } else if (y < h - 1) {
+          setBlock(x, y, z, isBeach ? SAND : DIRT);
+        } else if (y === h - 1) {
+          setBlock(x, y, z, isBeach ? SAND : (isStone ? STONE : GRASS));
+        } else if (y <= 2 && isBeach) {
+          setBlock(x, y, z, WATER_B);
+        }
+      }
+
+      // Scatter trees on grass areas
+      if (!isBeach && !isStone && Math.random() < 0.04) {
+        const tx = x, tz = z, ty = h;
+        if (tx > 1 && tx < WORLD_W-2 && tz > 1 && tz < WORLD_D-2) {
+          // Trunk
+          for (let t = 0; t < 4; t++) setBlock(tx, ty + t, tz, WOOD);
+          // Leaves crown
+          for (let lx = -2; lx <= 2; lx++)
+          for (let lz = -2; lz <= 2; lz++)
+          for (let ly = 2; ly <= 4; ly++) {
+            if (Math.abs(lx) === 2 && Math.abs(lz) === 2 && ly !== 3) continue;
+            setBlock(tx+lx, ty+ly, tz+lz, LEAVES);
+          }
+        }
+      }
+    }
+  }
+}
+
+generateTerrain();
+
+// ─── Mesh Building ────────────────────────────────────────────────────────────
+// We build one merged geometry per block type for performance
+const blockMeshes = {};
+
+function isFaceVisible(x, y, z, nx, ny, nz) {
+  const n = getBlock(x+nx, y+ny, z+nz);
+  return n === AIR || n === WATER_B;
+}
+
+function buildWorld() {
+  // Remove old meshes
+  Object.values(blockMeshes).forEach(m => scene.remove(m));
+
+  // Collect faces per block type
+  const geometries = {};
+  const dirs = [
+    [0, 1, 0], [0,-1, 0], [0, 0, 1],
+    [0, 0,-1], [1, 0, 0], [-1, 0, 0]
+  ];
+  const faceColors = {
+    [GRASS]:  [0x4e9e2d, 0x5a3a1a, 0x5a7a30, 0x5a7a30, 0x5a7a30, 0x5a7a30],
+    [DIRT]:   [0x7a4e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d, 0x7a4e2d],
+    [STONE]:  [0x888888, 0x777777, 0x838383, 0x838383, 0x808080, 0x808080],
+    [WOOD]:   [0x6b4423, 0x6b4423, 0x8b5e2f, 0x8b5e2f, 0x8b5e2f, 0x8b5e2f],
+    [LEAVES]: [0x2d7a1a, 0x2d7a1a, 0x317a1a, 0x317a1a, 0x317a1a, 0x317a1a],
+    [SAND]:   [0xd4b96a, 0xc4a95a, 0xcfb465, 0xcfb465, 0xcfb465, 0xcfb465],
+    [WATER_B]:[0x3366dd, 0x3366dd, 0x3366dd, 0x3366dd, 0x3366dd, 0x3366dd],
+  };
+
+  // Face vertex offsets: +x right, +y up, +z forward (toward camera)
+  const faceVerts = [
+    // Top (+Y)
+    [[0,1,0],[1,1,0],[1,1,1],[0,1,1]],
+    // Bottom (-Y)
+    [[0,0,1],[1,0,1],[1,0,0],[0,0,0]],
+    // Front (+Z)
+    [[0,0,1],[1,0,1],[1,1,1],[0,1,1]],
+    // Back (-Z)
+    [[1,0,0],[0,0,0],[0,1,0],[1,1,0]],
+    // Right (+X)
+    [[1,0,1],[1,0,0],[1,1,0],[1,1,1]],
+    // Left (-X)
+    [[0,0,0],[0,0,1],[0,1,1],[0,1,0]],
+  ];
+
+  const typeVerts = {};
+  const typeColors = {};
+
+  for (let x = 0; x < WORLD_W; x++)
+  for (let y = 0; y < MAX_HEIGHT; y++)
+  for (let z = 0; z < WORLD_D; z++) {
+    const type = getBlock(x, y, z);
+    if (type === AIR) continue;
+
+    if (!typeVerts[type]) { typeVerts[type] = []; typeColors[type] = []; }
+
+    for (let f = 0; f < 6; f++) {
+      const [nx,ny,nz] = dirs[f];
+      if (!isFaceVisible(x, y, z, nx, ny, nz)) continue;
+
+      const verts = faceVerts[f];
+      const c = new THREE.Color(faceColors[type][f] || faceColors[type][0]);
+
+      for (const [vx,vy,vz] of verts) {
+        typeVerts[type].push(x + vx, y + vy, z + vz);
+        typeColors[type].push(c.r, c.g, c.b);
+      }
+
+      // Two triangles per quad: 0,1,2 and 0,2,3
+      // We'll build indices when constructing geometry
+    }
+  }
+
+  for (const typeStr of Object.keys(typeVerts)) {
+    const type = parseInt(typeStr);
+    const vArr = typeVerts[type];
+    const cArr = typeColors[type];
+    const numVerts = vArr.length / 3;
+    const numQuads = numVerts / 4;
+
+    const indices = [];
+    for (let q = 0; q < numQuads; q++) {
+      const b = q * 4;
+      indices.push(b, b+1, b+2, b, b+2, b+3);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(vArr, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(cArr, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+
+    const isTransparent = (type === WATER_B || type === LEAVES);
+    const mat = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      transparent: isTransparent,
+      opacity: type === WATER_B ? 0.7 : 0.9,
+      side: isTransparent ? THREE.DoubleSide : THREE.FrontSide,
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = true;
+    mesh.castShadow = true;
+    scene.add(mesh);
+    blockMeshes[type] = mesh;
+  }
+}
+
+buildWorld();
+
+// ─── Player ───────────────────────────────────────────────────────────────────
+const player = {
+  pos: new THREE.Vector3(WORLD_W/2, 8, WORLD_D/2),
+  vel: new THREE.Vector3(0, 0, 0),
+  yaw: 0,    // horizontal look (radians)
+  pitch: 0,  // vertical look (radians)
+  onGround: false,
+};
+
+// Place player on top of terrain at spawn
+function spawnPlayer() {
+  const sx = Math.floor(WORLD_W/2), sz = Math.floor(WORLD_D/2);
+  for (let y = MAX_HEIGHT-1; y >= 0; y--) {
+    if (getBlock(sx, y, sz) !== AIR) {
+      player.pos.set(sx + 0.5, y + 1 + PLAYER_HEIGHT, sz + 0.5);
+      break;
+    }
+  }
+}
+spawnPlayer();
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => { keys[e.code] = true; });
+document.addEventListener('keyup',   e => { keys[e.code] = false; });
+
+let locked = false;
+const overlay = document.getElementById('overlay');
+const crosshair = document.getElementById('crosshair');
+const hud = document.getElementById('hud');
+
+document.getElementById('startBtn').addEventListener('click', () => {
+  renderer.domElement.requestPointerLock();
+});
+
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === renderer.domElement;
+  overlay.style.display = locked ? 'none' : 'flex';
+  crosshair.style.display = locked ? 'block' : 'none';
+  hud.style.display = locked ? 'block' : 'none';
+});
+
+document.addEventListener('mousemove', e => {
+  if (!locked) return;
+  const sens = 0.002;
+  player.yaw   -= e.movementX * sens;
+  player.pitch -= e.movementY * sens;
+  player.pitch = Math.max(-Math.PI/2 + 0.05, Math.min(Math.PI/2 - 0.05, player.pitch));
+});
+
+// ─── Collision ────────────────────────────────────────────────────────────────
+function solidBlock(x, y, z) {
+  const b = getBlock(Math.floor(x), Math.floor(y), Math.floor(z));
+  return b !== AIR && b !== WATER_B && b !== LEAVES;
+}
+
+function playerAABB() {
+  return {
+    minX: player.pos.x - PLAYER_RADIUS,
+    maxX: player.pos.x + PLAYER_RADIUS,
+    minY: player.pos.y - PLAYER_HEIGHT,
+    maxY: player.pos.y + 0.1,
+    minZ: player.pos.z - PLAYER_RADIUS,
+    maxZ: player.pos.z + PLAYER_RADIUS,
+  };
+}
+
+function resolveAxis(axis, delta) {
+  // Move player by delta on one axis, then resolve collisions
+  player.pos[axis] += delta;
+  const bb = playerAABB();
+  const x0 = Math.floor(bb.minX), x1 = Math.floor(bb.maxX);
+  const y0 = Math.floor(bb.minY), y1 = Math.floor(bb.maxY);
+  const z0 = Math.floor(bb.minZ), z1 = Math.floor(bb.maxZ);
+
+  for (let bx = x0; bx <= x1; bx++)
+  for (let by = y0; by <= y1; by++)
+  for (let bz = z0; bz <= z1; bz++) {
+    if (!solidBlock(bx, by, bz)) continue;
+
+    // Block AABB
+    const blockMinX = bx, blockMaxX = bx + 1;
+    const blockMinY = by, blockMaxY = by + 1;
+    const blockMinZ = bz, blockMaxZ = bz + 1;
+
+    // Check actual overlap
+    if (bb.maxX <= blockMinX || bb.minX >= blockMaxX) continue;
+    if (bb.maxY <= blockMinY || bb.minY >= blockMaxY) continue;
+    if (bb.maxZ <= blockMinZ || bb.minZ >= blockMaxZ) continue;
+
+    if (axis === 'x') {
+      if (delta > 0) player.pos.x = blockMinX - PLAYER_RADIUS;
+      else           player.pos.x = blockMaxX + PLAYER_RADIUS;
+      player.vel.x = 0;
+    } else if (axis === 'y') {
+      if (delta > 0) {
+        player.pos.y = blockMinY - 0.1;
+        player.vel.y = 0;
+      } else {
+        player.pos.y = blockMaxY + PLAYER_HEIGHT;
+        player.onGround = true;
+        player.vel.y = 0;
+      }
+    } else {
+      if (delta > 0) player.pos.z = blockMinZ - PLAYER_RADIUS;
+      else           player.pos.z = blockMaxZ + PLAYER_RADIUS;
+      player.vel.z = 0;
+    }
+
+    // Re-read after push
+    const bb2 = playerAABB();
+    bb.minX = bb2.minX; bb.maxX = bb2.maxX;
+    bb.minY = bb2.minY; bb.maxY = bb2.maxY;
+    bb.minZ = bb2.minZ; bb.maxZ = bb2.maxZ;
+  }
+}
+
+// ─── Game Loop ────────────────────────────────────────────────────────────────
+let lastTime = performance.now();
+
+function update(dt) {
+  if (!locked) return;
+
+  // Build move direction from keys
+  const forward = new THREE.Vector3(
+    Math.sin(player.yaw), 0, Math.cos(player.yaw)
+  ).negate();
+  const right = new THREE.Vector3().crossVectors(
+    forward, new THREE.Vector3(0,1,0)
+  ).normalize();
+
+  const move = new THREE.Vector3();
+  if (keys['KeyW']) move.add(forward);
+  if (keys['KeyS']) move.sub(forward);
+  if (keys['KeyA']) move.sub(right);
+  if (keys['KeyD']) move.add(right);
+  if (move.lengthSq() > 0) move.normalize();
+
+  const speed = (keys['ShiftLeft'] || keys['ShiftRight']) ? MOVE_SPEED * 1.8 : MOVE_SPEED;
+  player.vel.x = move.x * speed;
+  player.vel.z = move.z * speed;
+
+  // Jump
+  if (keys['Space'] && player.onGround) {
+    player.vel.y = JUMP_VEL;
+    player.onGround = false;
+  }
+
+  // Gravity
+  player.vel.y += GRAVITY * dt;
+
+  // Resolve collisions per axis
+  player.onGround = false;
+  resolveAxis('x', player.vel.x * dt);
+  resolveAxis('y', player.vel.y * dt);
+  resolveAxis('z', player.vel.z * dt);
+
+  // Fall boundary
+  if (player.pos.y < -10) spawnPlayer();
+
+  // Update camera
+  camera.position.copy(player.pos);
+  camera.rotation.order = 'YXZ';
+  camera.rotation.y = player.yaw;
+  camera.rotation.x = player.pitch;
+}
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  update(dt);
+  renderer.render(scene, camera);
+}
+
+animate(performance.now());
+
+// ─── Resize ───────────────────────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
